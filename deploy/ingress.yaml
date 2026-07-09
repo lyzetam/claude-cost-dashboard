@@ -1,0 +1,25 @@
+# Optional — expose via your ingress controller. Adjust ingressClassName + host + TLS
+# to your setup (nginx, traefik, etc.). Delete this file if you use port-forward or a LoadBalancer.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: claude-cost-dashboard
+  namespace: claude-cost-dashboard
+  # annotations:
+  #   cert-manager.io/cluster-issuer: "letsencrypt-prod"   # if using cert-manager
+spec:
+  ingressClassName: nginx   # or traefik, etc.
+  rules:
+    - host: claude-cost.example.com   # <-- change me
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: claude-cost-dashboard
+                port:
+                  number: 80
+  # tls:
+  #   - hosts: ["claude-cost.example.com"]
+  #     secretName: claude-cost-dashboard-tls
