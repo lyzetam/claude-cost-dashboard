@@ -3,6 +3,7 @@ name: Build & Push
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 env:
@@ -23,11 +24,17 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     # Only push images from the canonical repo; forks run tests only.
-    if: github.event_name == 'push' && github.repository == 'lyzetam/claude-cost-dashboard'
+    if: github.event_name != 'pull_request' && github.repository == 'lyzetam/claude-cost-dashboard'
     steps:
       - uses: actions/checkout@v4
-      - id: sha
-        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=tag                          # git tag v0.1.0 -> image :v0.1.0
+            type=sha,prefix=sha-,format=short           # -> :sha-abc1234 (rollback archive)
+            type=raw,value=latest,enable={{is_default_branch}}
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -41,6 +48,5 @@ jobs:
           push: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:sha-${{ steps.sha.outputs.short }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
