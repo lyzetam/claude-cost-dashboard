@@ -41,7 +41,9 @@
   .sub{color:var(--ink-2)}
 
   /* header */
-  header{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:26px}
+  /* wrap so the window picker drops to its own line on narrow screens instead
+     of forcing the page wider than the viewport */
+  header{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:26px}
   .brand{display:flex;align-items:center;gap:12px}
   .mark{width:34px;height:34px;border-radius:9px;background:var(--accent);flex:0 0 auto;
     display:grid;place-items:center;color:#fff;font-family:var(--mono);font-weight:700;box-shadow:var(--sh)}
@@ -68,6 +70,11 @@
   .chip.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
   .chip.crit{color:var(--crit);border-color:color-mix(in srgb,var(--crit) 40%,transparent)}
   .dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:0 0 auto}
+
+  /* window picker — chips that happen to be links; the active one is a span */
+  .picker{display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:0 0 auto}
+  a.chip{text-decoration:none;transition:border-color .12s,color .12s}
+  a.chip:hover{color:var(--ink);border-color:var(--ink-3)}
 
   /* kpi */
   .kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:26px}

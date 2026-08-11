@@ -579,8 +579,12 @@ def build_view(cache: dict, days_param: str | None = None,
         # only while every day has traffic; an idle day would otherwise shrink the
         # label ("vs. previous 30 days" over a 35-day window) and inflate the
         # daily average by dividing by a smaller denominator.
+        # max_days/default_days ride along so the renderer can build a window
+        # picker without re-deriving the cache geometry.
         window=dict(start=start.isoformat(), end=(end - dt.timedelta(days=1)).isoformat(),
-                    days=window_days, tz=cache["tz"]),
+                    days=window_days, tz=cache["tz"],
+                    max_days=max_days, default_days=cache["default_days"],
+                    custom=bool(start_param or end_param)),
         notes=notes,
         comparison=comparison,
         generated_at=cache["generated_at"],
@@ -883,6 +887,23 @@ def render_html(d: dict, css: str) -> str:
     <div class="card msplit">{rows_ws}</div>{note}
   </section>'''
 
+    # Window picker. Plain links, no JS: each one is just ?days=N, which is the
+    # same contract /api/data takes. Offered windows are capped at max_days
+    # because anything longer has no complete period to compare against.
+    win = d["window"]
+    wmax, wdefault = win.get("max_days", 45), win.get("default_days", 35)
+    offered = sorted({7, 14, 30, wdefault, wmax})
+    picker = "".join(
+        (f'<span class="chip good"><span class="dot"></span>{n}d</span>'
+         if (not win.get("custom") and n == win["days"])
+         else f'<a class="chip" href="?days={n}">{n}d</a>')
+        for n in offered if n <= wmax
+    )
+    if win.get("custom"):
+        picker += (f'<span class="chip good"><span class="dot"></span>'
+                   f'{_esc(win["start"])} → {_esc(win["end"])}</span>')
+    window_picker = f'<div class="picker">{picker}</div>'
+
     org = _esc(d["org"]) if d.get("org") else ""
     title_org = f" — {org}" if org else ""
     subtitle_org = f"{org} · " if org else ""
@@ -961,6 +982,7 @@ def render_html(d: dict, css: str) -> str:
     <div class="brand"><div class="mark">◆</div>
       <div><h1>Claude API — Cost &amp; Usage</h1>
         <div class="sub num">{subtitle_org}{_esc(d["window"]["start"])} → {_esc(d["window"]["end"])} · updated {_esc(d["generated_at"])}</div></div></div>
+    {window_picker}
   </header>
 
   {notes_section}
