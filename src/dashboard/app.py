@@ -113,8 +113,11 @@ async def readyz() -> Response:
 
 
 @app.get("/api/data")
-async def api_data(days: str | None = None, start: str | None = None,
-                    end: str | None = None) -> Response:
+# Deliberately sync: slicing the cache and rendering is CPU work, and FastAPI
+# runs a sync handler in a threadpool. As `async def` it would run on the event
+# loop and one slow render would stall every concurrent request.
+def api_data(days: str | None = None, start: str | None = None,
+             end: str | None = None) -> Response:
     # Params are taken as raw strings (not `int`/`date`) so a garbage value
     # falls back to the default window instead of FastAPI auto-422ing it —
     # this is a dashboard, not an API that should reject bad input.
@@ -142,16 +145,20 @@ _STALE_BANNER = (
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index(days: str | None = None, start: str | None = None,
-                 end: str | None = None) -> HTMLResponse:
+def index(days: str | None = None, start: str | None = None,   # sync on purpose — see api_data
+          end: str | None = None) -> HTMLResponse:
     if state.cache is not None:
         html = render_html(build_view(state.cache, days, start, end), CSS)
         age = _staleness_seconds()
-        banner = (
-            _STALE_BANNER.format(age=age, limit=STALE_AFTER_SECONDS)
-            if age is not None and age > STALE_AFTER_SECONDS
-            else ""
-        )
-        return HTMLResponse(banner + html)
+        if age is not None and age > STALE_AFTER_SECONDS:
+            banner = _STALE_BANNER.format(age=age, limit=STALE_AFTER_SECONDS)
+            # Insert after the stylesheet rather than before <title>: a leading
+            # <div> forces the parser out of <head> and would silently break any
+            # future head content.
+            marker = "</style>"
+            i = html.find(marker)
+            html = (html[:i + len(marker)] + banner + html[i + len(marker):]
+                    if i != -1 else banner + html)
+        return HTMLResponse(html)
     err = f"<p style='color:#d23f3f'>{state.last_error}</p>" if state.last_error else ""
     return HTMLResponse(_WARMING.format(err=err), status_code=503)

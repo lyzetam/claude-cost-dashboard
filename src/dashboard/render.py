@@ -568,19 +568,24 @@ def build_view(cache: dict, days_param: str | None = None,
     key_rows.sort(key=lambda r: -r["usd"])
 
     peak_day = max(by_day.items(), key=lambda x: x[1]) if by_day else ("-", 0.0)
+    window_days = (end - start).days
 
     return dict(
         org=cache["org"],
         billed=billed,
         reconciliation=recon,
         unpriced_models=sorted(usage["unpriced"]),
+        # Window length is CALENDAR days, not days-that-had-spend. They are equal
+        # only while every day has traffic; an idle day would otherwise shrink the
+        # label ("vs. previous 30 days" over a 35-day window) and inflate the
+        # daily average by dividing by a smaller denominator.
         window=dict(start=start.isoformat(), end=(end - dt.timedelta(days=1)).isoformat(),
-                    days=len(days_sorted), tz=cache["tz"]),
+                    days=window_days, tz=cache["tz"]),
         notes=notes,
         comparison=comparison,
         generated_at=cache["generated_at"],
         total_usd=round(total, 2),
-        avg_daily_usd=round(total / max(len(days_sorted), 1), 2),
+        avg_daily_usd=round(total / max(window_days, 1), 2),
         peak_day=[peak_day[0], round(peak_day[1], 2)],
         active_hours=cache["active_hours"],
         total_hours=cache["total_hours"],
