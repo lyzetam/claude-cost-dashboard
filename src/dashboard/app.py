@@ -17,7 +17,7 @@ from importlib import resources
 from fastapi import FastAPI, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from .render import AdminClient, Config, ConfigError, render_html
+from .render import AdminClient, Config, ConfigError, build_view, render_html
 
 log = logging.getLogger("dashboard")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -34,8 +34,10 @@ CSS = resources.files("dashboard").joinpath("style.css").read_text(encoding="utf
 
 
 class State:
-    html: str | None = None
-    data: dict | None = None
+    # `cache` is the wide, disaggregated CACHE_DAYS window fetched by the
+    # background loop — GET / and /api/data slice + render it per request
+    # (see build_view/render_html), so no HTML is pre-rendered here.
+    cache: dict | None = None
     generated_at: dt.datetime | None = None
     last_error: str | None = None
 
@@ -45,24 +47,24 @@ app = FastAPI(title="Claude API Cost Dashboard", docs_url=None, redoc_url=None)
 
 
 def _refresh_once() -> None:
-    """Blocking: fetch + compute + render. Runs in a worker thread."""
+    """Blocking: fetch the wide cache window. Runs in a worker thread.
+
+    Aggregation and rendering happen per request from this cache — see
+    build_view/render_html — so a refresh cycle does no CPU work beyond the
+    hour-of-day/day-of-week pass baked into AdminClient.gather().
+    """
     cfg = Config.from_env()
     client = AdminClient(cfg)
     try:
-        data = client.gather()
-        html = render_html(data, CSS)
+        cache = client.gather()
     finally:
         client.close()
-    state.data = data
-    state.html = html
+    state.cache = cache
     state.generated_at = dt.datetime.now(dt.timezone.utc)
     state.last_error = None
-    log.info("refreshed: total=$%.2f over %d days across %d keys",
-             data["total_usd"], data["window"]["days"], len(data["keys"]))
-    if data.get("unpriced_models"):
-        log.warning("no list price for %s — their spend is a placeholder estimate; "
-                    "add them to PRICES in render.py",
-                    ", ".join(data["unpriced_models"]))
+    log.info("refreshed: cache spans %s to %s (%d usage buckets, %d cost buckets)",
+             cache["cache_start"], cache["cache_end"],
+             len(cache["usage_buckets"]), len(cache["cost_desc_buckets"]))
 
 
 async def _refresh_loop() -> None:
@@ -111,10 +113,14 @@ async def readyz() -> Response:
 
 
 @app.get("/api/data")
-async def api_data() -> Response:
-    if state.data is None:
+async def api_data(days: str | None = None, start: str | None = None,
+                    end: str | None = None) -> Response:
+    # Params are taken as raw strings (not `int`/`date`) so a garbage value
+    # falls back to the default window instead of FastAPI auto-422ing it —
+    # this is a dashboard, not an API that should reject bad input.
+    if state.cache is None:
         return JSONResponse({"error": state.last_error or "warming up"}, status_code=503)
-    return JSONResponse(state.data)
+    return JSONResponse(build_view(state.cache, days, start, end))
 
 
 _WARMING = (
@@ -136,14 +142,16 @@ _STALE_BANNER = (
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index() -> HTMLResponse:
-    if state.html is not None:
+async def index(days: str | None = None, start: str | None = None,
+                 end: str | None = None) -> HTMLResponse:
+    if state.cache is not None:
+        html = render_html(build_view(state.cache, days, start, end), CSS)
         age = _staleness_seconds()
         banner = (
             _STALE_BANNER.format(age=age, limit=STALE_AFTER_SECONDS)
             if age is not None and age > STALE_AFTER_SECONDS
             else ""
         )
-        return HTMLResponse(banner + state.html)
+        return HTMLResponse(banner + html)
     err = f"<p style='color:#d23f3f'>{state.last_error}</p>" if state.last_error else ""
     return HTMLResponse(_WARMING.format(err=err), status_code=503)

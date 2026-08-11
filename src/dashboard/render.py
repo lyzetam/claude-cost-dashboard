@@ -75,7 +75,8 @@ class IncompleteData(RuntimeError):
 @dataclass
 class Config:
     admin_key: str
-    days: int = 35
+    days: int = 35        # default selectable window (?days= with no query param)
+    cache_days: int = 90  # how much history the background refresh keeps disaggregated
     tz: str = "America/Chicago"
     org: str = ""  # optional label shown in the header; set via ORG_NAME
 
@@ -87,6 +88,7 @@ class Config:
         return cls(
             admin_key=key,
             days=int(os.environ.get("WINDOW_DAYS", "35")),
+            cache_days=int(os.environ.get("CACHE_DAYS", "90")),
             tz=os.environ.get("LOCAL_TZ", "America/Chicago"),
             org=os.environ.get("ORG_NAME", ""),
         )
@@ -218,53 +220,29 @@ class AdminClient:
                 )
             return data
 
-    def _billed(self, start: dt.datetime, end: dt.datetime) -> dict:
-        """Anthropic's invoice for the window, from cost_report.
-
-        Chunked at 30 days because the endpoint caps `limit` at 31 buckets.
-        Fetched twice — once grouped by description (model / token type /
-        context tier), once by workspace — because it accepts only one
-        grouping dimension per call.
-        """
-        names = {
-            w["id"]: w.get("name") or w["id"]
-            for w in self._get("workspaces", [("limit", "100")]).get("data", [])
-        }
-        by_desc, by_ws = [], []
-        for a, b in _chunks(start, end, 30):
-            base = [("starting_at", _iso(a)), ("ending_at", _iso(b)), ("limit", "31")]
-            by_desc += self._get("cost_report", base + [("group_by[]", "description")]).get("data", [])
-            by_ws += self._get("cost_report", base + [("group_by[]", "workspace_id")]).get("data", [])
-
-        billed = cost.aggregate(by_desc, names)
-        # The description grouping carries no workspace_id, so take that cut
-        # from the second pass and graft it on.
-        billed["by_workspace"] = cost.aggregate(by_ws, names)["by_workspace"]
-        return billed
-
     def gather(self) -> dict:
+        """Wide fetch for the background refresh loop: CACHE_DAYS of daily,
+        disaggregated records. No aggregation happens here beyond hour-of-day/
+        day-of-week (pinned to the last 7 days — see module docstring on why
+        hourly data can't scale to the full cache span). Everything else is
+        sliced and aggregated per request by `build_view`, from the raw
+        buckets kept below.
+        """
         cfg = self.cfg
         tz = ZoneInfo(cfg.tz)
         now = dt.datetime.now(dt.timezone.utc)
         # align window to whole UTC days for stable buckets
-        end = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        start = end - dt.timedelta(days=cfg.days)
+        cache_end = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        cache_start = cache_end - dt.timedelta(days=cfg.cache_days)
 
         keymap = {
             k["id"]: k
             for k in self._get("api_keys", [("limit", "100")]).get("data", [])
         }
 
-        # --- daily usage grouped by key + model (<=31d buckets) ---
-        by_key: dict[str, dict] = {}
-        by_model: dict[str, float] = {}
-        by_day: dict[str, float] = {}
-        by_key_day: dict[str, dict[str, float]] = {}
-        by_key_ttype: dict[str, dict[str, float]] = {}
-        days_seen: set[str] = set()
-        unpriced: set[str] = set()
-
-        for a, b in _chunks(start, end, 30):
+        # --- daily usage grouped by key + model (<=31d buckets/request) ---
+        usage_buckets: list[dict] = []
+        for a, b in _chunks(cache_start, cache_end, 30):
             data = self._get(
                 "usage_report/messages",
                 [
@@ -276,37 +254,35 @@ class AdminClient:
                     ("group_by[]", "model"),
                 ],
             )
-            for bucket in data.get("data", []):
-                day = bucket["starting_at"][:10]
-                days_seen.add(day)
-                by_day.setdefault(day, 0.0)
-                for rec in bucket["results"]:
-                    kid = rec.get("api_key_id") or "(unattributed)"
-                    model = rec.get("model") or "(unknown)"
-                    d = dollars(rec, unpriced)
-                    t = tokens(rec)
-                    k = by_key.setdefault(kid, dict(usd=0.0, tokens=0, models={}))
-                    k["usd"] += d
-                    k["tokens"] += t
-                    k["models"][model] = k["models"].get(model, 0.0) + d
-                    by_model[model] = by_model.get(model, 0.0) + d
-                    by_day[day] += d
-                    by_key_day.setdefault(kid, {}).setdefault(day, 0.0)
-                    by_key_day[kid][day] += d
-                    tt = by_key_ttype.setdefault(
-                        kid, dict(input=0.0, output=0.0, cache_write=0.0, cache_read=0.0)
-                    )
-                    for kk, vv in _ttype_dollars(rec).items():
-                        tt[kk] += vv
+            usage_buckets += data.get("data", [])
 
-        days_sorted = sorted(days_seen)
+        # --- Anthropic's invoice, from cost_report. Chunked at 30 days because
+        # the endpoint caps `limit` at 31 buckets. Fetched twice — once grouped
+        # by description (model / token type / context tier), once by
+        # workspace — because it accepts only one grouping dimension per call.
+        workspace_names = {
+            w["id"]: w.get("name") or w["id"]
+            for w in self._get("workspaces", [("limit", "100")]).get("data", [])
+        }
+        cost_desc_buckets: list[dict] = []
+        cost_ws_buckets: list[dict] = []
+        for a, b in _chunks(cache_start, cache_end, 30):
+            base = [("starting_at", _iso(a)), ("ending_at", _iso(b)), ("limit", "31")]
+            cost_desc_buckets += self._get(
+                "cost_report", base + [("group_by[]", "description")]
+            ).get("data", [])
+            cost_ws_buckets += self._get(
+                "cost_report", base + [("group_by[]", "workspace_id")]
+            ).get("data", [])
 
-        # --- hourly patterns grouped by key+model (<=168h buckets) ---
+        # --- hourly patterns, pinned to the last 7 days regardless of the
+        # selected window: hourly buckets don't scale to CACHE_DAYS of caching. ---
+        hod_start = max(cache_end - dt.timedelta(days=7), cache_start)
         hod = {h: 0.0 for h in range(24)}
         dow = {d: 0.0 for d in range(7)}
         active_hours = 0
         total_hours = 0
-        for a, b in _chunks(start, end, 7):
+        for a, b in _chunks(hod_start, cache_end, 7):
             data = self._get(
                 "usage_report/messages",
                 [
@@ -324,73 +300,304 @@ class AdminClient:
                 loc = ts.astimezone(tz)
                 busd = 0.0
                 for rec in bucket["results"]:
-                    d = dollars(rec, unpriced)
+                    d = dollars(rec)  # unpriced models are tracked per-window in build_view
                     hod[loc.hour] += d
                     dow[loc.weekday()] += d
                     busd += d
                 if busd > 0:
                     active_hours += 1
 
-        total = sum(v["usd"] for v in by_key.values())
-
-        # What Anthropic actually charged, and how far the token-meter estimate
-        # sits from it. If cost_report fails we raise and keep serving the last
-        # good page — a stale complete page beats a live half-page.
-        billed = self._billed(start, end)
-        recon = cost.reconcile(billed, by_model)
-
-        # ---- key rows ----
-        key_rows = []
-        for kid, v in by_key.items():
-            meta = keymap.get(kid, {})
-            top_model = (
-                max(v["models"].items(), key=lambda x: x[1])[0] if v["models"] else "-"
-            )
-            key_rows.append(
-                dict(
-                    id=kid,
-                    name=meta.get("name", "(unattributed)"),
-                    status=meta.get("status", "-"),
-                    workspace_id=meta.get("workspace_id"),
-                    usd=round(v["usd"], 2),
-                    tokens=v["tokens"],
-                    top_model=top_model,
-                    ttype={k2: round(x, 2) for k2, x in by_key_ttype.get(kid, {}).items()},
-                )
-            )
-        key_rows.sort(key=lambda r: -r["usd"])
-
-        peak_day = max(by_day.items(), key=lambda x: x[1]) if by_day else ("-", 0.0)
         dow_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-
         return dict(
+            cache_start=cache_start.date(),
+            cache_end=cache_end.date(),
+            cache_days=cfg.cache_days,
+            default_days=cfg.days,
             org=cfg.org,
-            billed=billed,
-            reconciliation=recon,
-            unpriced_models=sorted(unpriced),
-            window=dict(start=start.date().isoformat(), end=end.date().isoformat(),
-                        days=len(days_sorted), tz=cfg.tz),
-            generated_at=now.astimezone(tz).strftime("%Y-%m-%d %H:%M %Z"),
-            total_usd=round(total, 2),
-            avg_daily_usd=round(total / max(len(days_sorted), 1), 2),
-            peak_day=[peak_day[0], round(peak_day[1], 2)],
+            tz=cfg.tz,
+            keymap=keymap,
+            workspace_names=workspace_names,
+            usage_buckets=usage_buckets,
+            cost_desc_buckets=cost_desc_buckets,
+            cost_ws_buckets=cost_ws_buckets,
+            hour_of_day=[dict(hour=h, usd=round(hod[h], 2)) for h in range(24)],
+            day_of_week=[dict(dow=d, name=dow_names[d], usd=round(dow[d], 2)) for d in range(7)],
             active_hours=active_hours,
             total_hours=total_hours,
-            by_model=[
-                dict(model=m, usd=round(u, 2), pct=round(100 * u / total, 1) if total else 0)
-                for m, u in sorted(by_model.items(), key=lambda x: -x[1])
-            ],
-            by_day=[dict(day=d, usd=round(by_day[d], 2)) for d in days_sorted],
-            keys=key_rows,
-            key_day_series={
-                kid: {d: round(by_key_day[kid].get(d, 0.0), 2) for d in days_sorted}
-                for kid in by_key
-            },
-            hour_of_day=[dict(hour=h, usd=round(hod[h], 2)) for h in range(24)],
-            day_of_week=[
-                dict(dow=d, name=dow_names[d], usd=round(dow[d], 2)) for d in range(7)
-            ],
+            hod_window=dict(
+                start=hod_start.date().isoformat(),
+                end=(cache_end - dt.timedelta(days=1)).date().isoformat(),
+            ),
+            generated_at=now.astimezone(tz).strftime("%Y-%m-%d %H:%M %Z"),
         )
+
+
+# ---------------------------------------------------------------------------
+# windowing — slice the cached raw records per request, no network involved
+# ---------------------------------------------------------------------------
+def _slice_by_day(buckets: list[dict], start: dt.date, end: dt.date) -> list[dict]:
+    """Half-open [start, end) filter on each bucket's day — the in-memory
+    equivalent of asking the API for a narrower starting_at/ending_at."""
+    return [b for b in buckets if start <= dt.date.fromisoformat(b["starting_at"][:10]) < end]
+
+
+def _aggregate_usage(buckets: list[dict]) -> dict:
+    """Same per-record pricing/aggregation the original fetch-loop did inline,
+    now reusable over any bucket subset so a request-time window slice can
+    call it directly instead of the fetch always doing the summing."""
+    by_key: dict[str, dict] = {}
+    by_model: dict[str, float] = {}
+    by_day: dict[str, float] = {}
+    by_key_day: dict[str, dict[str, float]] = {}
+    by_key_ttype: dict[str, dict[str, float]] = {}
+    days_seen: set[str] = set()
+    unpriced: set[str] = set()
+
+    for bucket in buckets:
+        day = bucket["starting_at"][:10]
+        days_seen.add(day)
+        by_day.setdefault(day, 0.0)
+        for rec in bucket.get("results", []):
+            kid = rec.get("api_key_id") or "(unattributed)"
+            model = rec.get("model") or "(unknown)"
+            d = dollars(rec, unpriced)
+            t = tokens(rec)
+            k = by_key.setdefault(kid, dict(usd=0.0, tokens=0, models={}))
+            k["usd"] += d
+            k["tokens"] += t
+            k["models"][model] = k["models"].get(model, 0.0) + d
+            by_model[model] = by_model.get(model, 0.0) + d
+            by_day[day] += d
+            by_key_day.setdefault(kid, {}).setdefault(day, 0.0)
+            by_key_day[kid][day] += d
+            tt = by_key_ttype.setdefault(
+                kid, dict(input=0.0, output=0.0, cache_write=0.0, cache_read=0.0)
+            )
+            for kk, vv in _ttype_dollars(rec).items():
+                tt[kk] += vv
+
+    return dict(
+        by_key=by_key, by_model=by_model, by_day=by_day, by_key_day=by_key_day,
+        by_key_ttype=by_key_ttype, days_seen=sorted(days_seen), unpriced=unpriced,
+    )
+
+
+def _slice_billed(desc_buckets: list[dict], ws_buckets: list[dict],
+                   workspace_names: dict[str, str], start: dt.date, end: dt.date) -> dict:
+    """Anthropic's invoice for a window, from cached cost_report buckets — the
+    request-time equivalent of the old AdminClient._billed, minus the fetch."""
+    billed = cost.aggregate(_slice_by_day(desc_buckets, start, end), workspace_names)
+    # The description grouping carries no workspace_id, so take that cut from
+    # the workspace-grouped slice and graft it on.
+    billed["by_workspace"] = cost.aggregate(
+        _slice_by_day(ws_buckets, start, end), workspace_names
+    )["by_workspace"]
+    return billed
+
+
+def resolve_window(cache_start: dt.date, cache_end: dt.date, default_days: int, max_days: int,
+                    days_param: str | None, start_param: str | None,
+                    end_param: str | None) -> dict:
+    """Turn ?days=N or ?start&end into a concrete [start, end) window inside
+    the cached span. Clamped to max_days so an equal-length comparison period
+    always fits inside the cache, and clamped to the cache span itself.
+
+    Never raises and never 4xxs — this is a dashboard, not an API. Bad input
+    falls back to the default window; every clamp/fallback is recorded in
+    `notes` so a truncated window is never silently displayed as complete.
+    """
+    notes: list[str] = []
+
+    def default_window() -> tuple[dt.date, dt.date]:
+        # Also respects max_days: if WINDOW_DAYS is misconfigured above
+        # CACHE_DAYS//2, the default window must still leave room for a full
+        # comparison period rather than silently exceeding the same limit a
+        # user-requested window would be clamped to.
+        e = cache_end
+        s = max(e - dt.timedelta(days=min(default_days, max_days)), cache_start)
+        return s, e
+
+    if start_param or end_param:
+        try:
+            s = dt.date.fromisoformat(start_param)
+            e_incl = dt.date.fromisoformat(end_param)
+        except (TypeError, ValueError):
+            notes.append(f"couldn't parse start/end — showing the default {default_days}-day window")
+            s, e = default_window()
+        else:
+            if s > e_incl:
+                notes.append(f"start is after end — showing the default {default_days}-day window")
+                s, e = default_window()
+            else:
+                e = e_incl + dt.timedelta(days=1)  # requested end is inclusive; window end is not
+                span = (e - s).days
+                if span > max_days:
+                    notes.append(
+                        f"requested {span}-day range exceeds the {max_days}-day max "
+                        f"(a full comparison period needs the rest of the cache) — clamped to {max_days} days"
+                    )
+                    e = s + dt.timedelta(days=max_days)
+
+                # Shift the whole window into the cache span rather than
+                # clamping each end independently — clamping s and e
+                # separately can invert the range (s > e, or an empty/
+                # unrelated slice) when the request doesn't overlap the
+                # cache at all, e.g. a range entirely before cache_start.
+                if e > cache_end:
+                    s -= e - cache_end
+                    e = cache_end
+                    notes.append(f"end clamped to {cache_end.isoformat()} — nothing cached after that")
+                if s < cache_start:
+                    e = min(e + (cache_start - s), cache_end)
+                    s = cache_start
+                    notes.append(f"start clamped to {cache_start.isoformat()} — nothing cached before that")
+                if s >= e:
+                    notes.append(f"requested range isn't cached — showing the default {default_days}-day window")
+                    s, e = default_window()
+    elif days_param is not None:
+        try:
+            n = int(days_param)
+            if n <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            notes.append(f"invalid days value — showing the default {default_days}-day window")
+            s, e = default_window()
+        else:
+            if n > max_days:
+                notes.append(
+                    f"{n}-day window exceeds the {max_days}-day max "
+                    f"(a full comparison period needs the rest of the cache) — clamped to {max_days} days"
+                )
+                n = max_days
+            e = cache_end
+            s = e - dt.timedelta(days=n)
+            if s < cache_start:
+                notes.append(f"only {(e - cache_start).days} days are cached — showing what's available")
+                s = cache_start
+    else:
+        s, e = default_window()
+
+    return dict(start=s, end=e, notes=notes)
+
+
+def _comparison_window(start: dt.date, end: dt.date,
+                        cache_start: dt.date) -> tuple[dt.date, dt.date] | None:
+    """The immediately preceding period of equal length, or None if the cache
+    doesn't reach back far enough to cover it completely."""
+    length = (end - start).days
+    prev_start = start - dt.timedelta(days=length)
+    if prev_start < cache_start:
+        return None
+    return prev_start, start
+
+
+def _build_comparison(current: dict, previous: dict) -> dict:
+    """Billed-dollar delta between two periods, total and per model. Billed
+    (not the token-meter estimate) because that's what the rest of the page
+    calls "the money" whenever cost_report is available."""
+    cur_total, prev_total = current["total_usd"], previous["total_usd"]
+    abs_delta = round(cur_total - prev_total, 2)
+    pct_delta = round(100 * abs_delta / prev_total, 1) if prev_total else None
+    direction = "up" if abs_delta > 0 else ("down" if abs_delta < 0 else "flat")
+
+    cur_by_key = {m["key"]: m for m in current["by_model"]}
+    prev_by_key = {m["key"]: m for m in previous["by_model"]}
+    by_model = []
+    for k in sorted(set(cur_by_key) | set(prev_by_key),
+                     key=lambda k: -cur_by_key.get(k, {}).get("usd", 0.0)):
+        c = cur_by_key.get(k, {}).get("usd", 0.0)
+        p = prev_by_key.get(k, {}).get("usd", 0.0)
+        name = cur_by_key.get(k, prev_by_key.get(k, {})).get("name", k)
+        d = round(c - p, 2)
+        by_model.append(dict(name=name, current=round(c, 2), previous=round(p, 2),
+                              abs_delta=d, pct_delta=round(100 * d / p, 1) if p else None))
+
+    return dict(available=True, current_total=round(cur_total, 2), previous_total=round(prev_total, 2),
+                abs_delta=abs_delta, pct_delta=pct_delta, direction=direction, by_model=by_model)
+
+
+def build_view(cache: dict, days_param: str | None = None,
+                start_param: str | None = None, end_param: str | None = None) -> dict:
+    """The per-request view: slice the cached raw records into a window,
+    aggregate them, and compute the previous-period comparison. Pure CPU over
+    already-fetched data — no network calls happen here."""
+    max_days = cache["cache_days"] // 2
+    w = resolve_window(cache["cache_start"], cache["cache_end"], cache["default_days"],
+                        max_days, days_param, start_param, end_param)
+    start, end, notes = w["start"], w["end"], list(w["notes"])
+
+    usage = _aggregate_usage(_slice_by_day(cache["usage_buckets"], start, end))
+    billed = _slice_billed(cache["cost_desc_buckets"], cache["cost_ws_buckets"],
+                            cache["workspace_names"], start, end)
+    recon = cost.reconcile(billed, usage["by_model"])
+
+    prev_range = _comparison_window(start, end, cache["cache_start"])
+    if prev_range is None:
+        comparison = dict(
+            available=False,
+            reason="the previous period isn't fully cached yet — no comparison shown",
+        )
+    else:
+        p_start, p_end = prev_range
+        billed_prev = _slice_billed(cache["cost_desc_buckets"], cache["cost_ws_buckets"],
+                                     cache["workspace_names"], p_start, p_end)
+        comparison = _build_comparison(billed, billed_prev)
+        comparison["previous_window"] = dict(
+            start=p_start.isoformat(), end=(p_end - dt.timedelta(days=1)).isoformat()
+        )
+
+    by_key = usage["by_key"]
+    by_day = usage["by_day"]
+    days_sorted = usage["days_seen"]
+    total = sum(v["usd"] for v in by_key.values())
+
+    key_rows = []
+    for kid, v in by_key.items():
+        meta = cache["keymap"].get(kid, {})
+        top_model = max(v["models"].items(), key=lambda x: x[1])[0] if v["models"] else "-"
+        key_rows.append(dict(
+            id=kid,
+            name=meta.get("name", "(unattributed)"),
+            status=meta.get("status", "-"),
+            workspace_id=meta.get("workspace_id"),
+            usd=round(v["usd"], 2),
+            tokens=v["tokens"],
+            top_model=top_model,
+            ttype={k2: round(x, 2) for k2, x in usage["by_key_ttype"].get(kid, {}).items()},
+        ))
+    key_rows.sort(key=lambda r: -r["usd"])
+
+    peak_day = max(by_day.items(), key=lambda x: x[1]) if by_day else ("-", 0.0)
+
+    return dict(
+        org=cache["org"],
+        billed=billed,
+        reconciliation=recon,
+        unpriced_models=sorted(usage["unpriced"]),
+        window=dict(start=start.isoformat(), end=(end - dt.timedelta(days=1)).isoformat(),
+                    days=len(days_sorted), tz=cache["tz"]),
+        notes=notes,
+        comparison=comparison,
+        generated_at=cache["generated_at"],
+        total_usd=round(total, 2),
+        avg_daily_usd=round(total / max(len(days_sorted), 1), 2),
+        peak_day=[peak_day[0], round(peak_day[1], 2)],
+        active_hours=cache["active_hours"],
+        total_hours=cache["total_hours"],
+        by_model=[
+            dict(model=m, usd=round(u, 2), pct=round(100 * u / total, 1) if total else 0)
+            for m, u in sorted(usage["by_model"].items(), key=lambda x: -x[1])
+        ],
+        by_day=[dict(day=d, usd=round(by_day[d], 2)) for d in days_sorted],
+        keys=key_rows,
+        key_day_series={
+            kid: {d: round(usage["by_key_day"][kid].get(d, 0.0), 2) for d in days_sorted}
+            for kid in by_key
+        },
+        hour_of_day=cache["hour_of_day"],
+        day_of_week=cache["day_of_week"],
+        hod_window=cache["hod_window"],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -690,6 +897,56 @@ def render_html(d: dict, css: str) -> str:
         if unpriced else ""
     )
 
+    # A requested window that got clamped or fell back must say so — a silently
+    # truncated window renders a confidently wrong number, worse than no number.
+    notes = d.get("notes") or []
+    notes_section = (
+        '<div class="card panel-pad" style="border-color:var(--warn);margin-bottom:18px">'
+        '<div class="eyebrow" style="color:var(--warn)">Window adjusted</div>'
+        f'<p style="margin:6px 0 0">{" · ".join(_esc(n) for n in notes)}</p></div>'
+        if notes else ""
+    )
+
+    # vs. previous period — placed right under the KPIs so a reader sees the
+    # delta before anything else. Never printed if the prior period isn't
+    # fully cached: a partial-vs-full comparison is worse than none.
+    cmp = d.get("comparison")
+    comparison_section = ""
+    if cmp and cmp.get("available"):
+        arrow = "▲" if cmp["direction"] == "up" else ("▼" if cmp["direction"] == "down" else "→")
+        cls = "warn" if cmp["direction"] == "up" else ("good" if cmp["direction"] == "down" else "")
+        pct_txt = f'{abs(cmp["pct_delta"])}%' if cmp["pct_delta"] is not None else "n/a"
+        pw = cmp.get("previous_window", {})
+        cmp_rows = "".join(
+            f'<div class="mrow"><div class="mn">{_esc(m["name"])}</div>'
+            f'<div class="mv">{_usd(m["current"])} <small>vs {_usd(m["previous"])} '
+            f'({"+" if m["abs_delta"] >= 0 else "−"}{_usd(abs(m["abs_delta"]))})</small></div></div>'
+            for m in cmp["by_model"]
+        )
+        comparison_section = f'''
+  <section><div class="sec-head"><h3>vs. previous {days} days</h3>
+      <div class="note">{_esc(pw.get("start", ""))} → {_esc(pw.get("end", ""))}</div></div>
+    <div class="card panel-pad" style="margin-bottom:14px">
+      <p style="margin:0">Billed <span class="hit">{_usd(cmp["current_total"])}</span> vs
+      <span class="num">{_usd(cmp["previous_total"])}</span> the period before —
+      <span class="chip {cls}"><span class="dot"></span>{arrow} {_usd(abs(cmp["abs_delta"]))} ({pct_txt})</span></p>
+    </div>
+    <div class="card msplit">{cmp_rows}</div>
+  </section>'''
+    elif cmp and not cmp.get("available"):
+        comparison_section = f'''
+  <section><div class="sec-head"><h3>vs. previous {days} days</h3></div>
+    <div class="card panel-pad"><p class="muted" style="margin:0">{_esc(cmp.get("reason", ""))}</p></div>
+  </section>'''
+
+    hod_window = d.get("hod_window")
+    hod_label = (
+        f'Hour of day · {_esc(d["window"]["tz"])} · pinned to the last 7 days '
+        f'({_esc(hod_window["start"])} → {_esc(hod_window["end"])}), not the {days}-day window above'
+        if hod_window else f'Hour of day · {_esc(d["window"]["tz"])}'
+    )
+    dow_label = "Day of week · last 7 days" if hod_window else "Day of week"
+
     return f'''<title>Claude API — Cost &amp; Usage{title_org}</title>
 <style>
 {css}
@@ -701,6 +958,7 @@ def render_html(d: dict, css: str) -> str:
         <div class="sub num">{subtitle_org}{_esc(d["window"]["start"])} → {_esc(d["window"]["end"])} · updated {_esc(d["generated_at"])}</div></div></div>
   </header>
 
+  {notes_section}
   {unpriced_note}
   <div class="verdict">
     <div class="eyebrow">Summary</div>
@@ -713,6 +971,8 @@ def render_html(d: dict, css: str) -> str:
   </div>
 
   <div class="kpis">{kpis}</div>
+
+{comparison_section}
 
   <section><div class="sec-head"><h3>Daily spend</h3><div class="note">peak {_usd(peak[1])} on {_esc(peak[0])}</div></div>
     <div class="card chart-card"><div class="chart-wrap">{chart}</div>
@@ -735,8 +995,8 @@ def render_html(d: dict, css: str) -> str:
 
   <section><div class="sec-head"><h3>When the spend happens</h3><div class="note">{_esc(pat_note)}</div></div>
     <div class="grid2">
-      <div class="card panel-pad"><div class="eyebrow">Hour of day · {_esc(d["window"]["tz"])}</div><div class="hod">{hod}</div></div>
-      <div class="card panel-pad"><div class="eyebrow">Day of week</div><div class="dow">{dow}</div></div>
+      <div class="card panel-pad"><div class="eyebrow">{hod_label}</div><div class="hod">{hod}</div></div>
+      <div class="card panel-pad"><div class="eyebrow">{dow_label}</div><div class="dow">{dow}</div></div>
     </div>
     <div class="card panel-pad" style="margin-top:18px">
       <div class="eyebrow">Cadence by key — steady drip vs. bursty batch</div>

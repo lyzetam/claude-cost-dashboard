@@ -6,14 +6,14 @@ import datetime as dt
 
 from fastapi.testclient import TestClient
 
+from _fixtures import make_cache
 from dashboard import app as appmod
 
 client = TestClient(appmod.app)
 
 
 def _reset_state():
-    appmod.state.html = None
-    appmod.state.data = None
+    appmod.state.cache = None
     appmod.state.generated_at = None
     appmod.state.last_error = None
 
@@ -27,7 +27,7 @@ def test_readyz_503_while_warming():
 
 def test_readyz_200_when_fresh():
     _reset_state()
-    appmod.state.html = "<title>ok</title>"
+    appmod.state.cache = make_cache()
     appmod.state.generated_at = dt.datetime.now(dt.timezone.utc)
     r = client.get("/readyz")
     assert r.status_code == 200
@@ -37,7 +37,7 @@ def test_readyz_200_when_fresh():
 def test_readyz_503_when_stale(monkeypatch):
     _reset_state()
     monkeypatch.setattr(appmod, "STALE_AFTER_SECONDS", 100)
-    appmod.state.html = "<title>ok</title>"
+    appmod.state.cache = make_cache()
     appmod.state.generated_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=500)
     appmod.state.last_error = "boom: connection reset"
     r = client.get("/readyz")
@@ -49,7 +49,7 @@ def test_readyz_503_when_stale(monkeypatch):
 def test_readyz_200_just_under_threshold(monkeypatch):
     _reset_state()
     monkeypatch.setattr(appmod, "STALE_AFTER_SECONDS", 100)
-    appmod.state.html = "<title>ok</title>"
+    appmod.state.cache = make_cache()
     appmod.state.generated_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=10)
     r = client.get("/readyz")
     assert r.status_code == 200
@@ -58,7 +58,7 @@ def test_readyz_200_just_under_threshold(monkeypatch):
 def test_healthz_always_200_even_when_stale(monkeypatch):
     _reset_state()
     monkeypatch.setattr(appmod, "STALE_AFTER_SECONDS", 100)
-    appmod.state.html = "<title>ok</title>"
+    appmod.state.cache = make_cache()
     appmod.state.generated_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=999)
     appmod.state.last_error = "still broken"
     r = client.get("/healthz")
@@ -67,18 +67,22 @@ def test_healthz_always_200_even_when_stale(monkeypatch):
 
 
 def test_index_serves_last_good_page_when_stale():
+    # Rendering moved from "background loop pre-renders one HTML string" to
+    # "render per request from the cached raw records" (see render.build_view),
+    # so there's no literal HTML string to plant in state anymore — instead we
+    # plant a minimal real cache and check the real render came back, not a 503.
     _reset_state()
-    appmod.state.html = "<title>ok</title><p>hi</p>"
+    appmod.state.cache = make_cache(org="Stale Org")
     appmod.state.generated_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=999999)
     r = client.get("/")
     assert r.status_code == 200
-    assert "<p>hi</p>" in r.text  # still serving the page, not a 503
+    assert "Stale Org" in r.text  # still serving the real page, not a 503
 
 
 def test_index_shows_staleness_banner_when_stale(monkeypatch):
     _reset_state()
     monkeypatch.setattr(appmod, "STALE_AFTER_SECONDS", 100)
-    appmod.state.html = "<title>ok</title><p>hi</p>"
+    appmod.state.cache = make_cache()
     appmod.state.generated_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=500)
     r = client.get("/")
     assert r.status_code == 200
@@ -87,7 +91,7 @@ def test_index_shows_staleness_banner_when_stale(monkeypatch):
 
 def test_index_no_banner_when_fresh():
     _reset_state()
-    appmod.state.html = "<title>ok</title><p>hi</p>"
+    appmod.state.cache = make_cache()
     appmod.state.generated_at = dt.datetime.now(dt.timezone.utc)
     r = client.get("/")
     assert r.status_code == 200
