@@ -55,6 +55,10 @@ def _refresh_once() -> None:
     state.last_error = None
     log.info("refreshed: total=$%.2f over %d days across %d keys",
              data["total_usd"], data["window"]["days"], len(data["keys"]))
+    if data.get("unpriced_models"):
+        log.warning("no list price for %s — their spend is a placeholder estimate; "
+                    "add them to PRICES in render.py",
+                    ", ".join(data["unpriced_models"]))
 
 
 async def _refresh_loop() -> None:

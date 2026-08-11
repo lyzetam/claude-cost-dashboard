@@ -18,23 +18,43 @@ import httpx
 BASE = "https://api.anthropic.com/v1/organizations"
 ANTHROPIC_VERSION = "2023-06-01"
 
-# List prices, USD per token. cache-write 5m = 1.25x input; cache-read = 0.1x input.
+# List prices, USD per token. cache-write 5m = 1.25x input, 1h = 2x input;
+# cache-read = 0.1x input. One line per model — add new ones here.
+def _tier(inp: float, out: float) -> dict[str, float]:
+    return dict(i=inp, o=out, cw5=inp * 1.25, cw1=inp * 2, cr=inp * 0.1)
+
+
+FABLE = _tier(10e-6, 50e-6)
+OPUS = _tier(5e-6, 25e-6)
+SONNET = _tier(3e-6, 15e-6)
+HAIKU = _tier(1e-6, 5e-6)
+
 PRICES: dict[str, dict[str, float]] = {
-    "claude-haiku-4-5-20251001": dict(i=1e-6, o=5e-6, cw5=1.25e-6, cw1=2e-6, cr=0.10e-6),
-    "claude-haiku-4-5":          dict(i=1e-6, o=5e-6, cw5=1.25e-6, cw1=2e-6, cr=0.10e-6),
-    "claude-sonnet-4-6":         dict(i=3e-6, o=15e-6, cw5=3.75e-6, cw1=6e-6, cr=0.30e-6),
-    "claude-sonnet-4-5-20250929": dict(i=3e-6, o=15e-6, cw5=3.75e-6, cw1=6e-6, cr=0.30e-6),
-    "claude-sonnet-4-20250514":  dict(i=3e-6, o=15e-6, cw5=3.75e-6, cw1=6e-6, cr=0.30e-6),
-    "claude-sonnet-5":           dict(i=3e-6, o=15e-6, cw5=3.75e-6, cw1=6e-6, cr=0.30e-6),
-    "claude-opus-4-8":           dict(i=5e-6, o=25e-6, cw5=6.25e-6, cw1=10e-6, cr=0.50e-6),
-    "claude-opus-4-7":           dict(i=5e-6, o=25e-6, cw5=6.25e-6, cw1=10e-6, cr=0.50e-6),
-    "claude-fable-5":            dict(i=10e-6, o=50e-6, cw5=12.5e-6, cw1=20e-6, cr=1.0e-6),
+    "claude-fable-5":             FABLE,
+    "claude-mythos-5":            FABLE,
+    "claude-opus-5":              OPUS,
+    "claude-opus-4-8":            OPUS,
+    "claude-opus-4-7":            OPUS,
+    "claude-opus-4-6":            OPUS,
+    "claude-sonnet-5":            SONNET,
+    "claude-sonnet-4-6":          SONNET,
+    "claude-sonnet-4-5-20250929": SONNET,
+    "claude-sonnet-4-20250514":   SONNET,
+    "claude-haiku-4-5":           HAIKU,
+    "claude-haiku-4-5-20251001":  HAIKU,
 }
-DEFAULT_PRICE = PRICES["claude-sonnet-4-6"]  # conservative fallback for unknown models
+# Unknown models price at the most expensive tier, so a model we haven't added
+# yet overstates rather than understates spend. Understating is the dangerous
+# direction: it hides money. Every unpriced model is named on the page and logged.
+FALLBACK_PRICE = FABLE
 
 
 class ConfigError(RuntimeError):
     pass
+
+
+class IncompleteData(RuntimeError):
+    """The API paginated a response we don't follow — totals would be understated."""
 
 
 @dataclass
@@ -64,8 +84,18 @@ def _cc(rec: dict) -> dict:
     return rec.get("cache_creation") or {}
 
 
-def dollars(rec: dict) -> float:
-    p = PRICES.get(rec.get("model") or "", DEFAULT_PRICE)
+def price_for(model: str, unpriced: set[str] | None = None) -> dict[str, float]:
+    """Look up list price. Records the model name when we have no price for it."""
+    p = PRICES.get(model)
+    if p is None:
+        if unpriced is not None:
+            unpriced.add(model or "(unknown)")
+        return FALLBACK_PRICE
+    return p
+
+
+def dollars(rec: dict, unpriced: set[str] | None = None) -> float:
+    p = price_for(rec.get("model") or "", unpriced)
     cc = _cc(rec)
     return (
         (rec.get("uncached_input_tokens") or 0) * p["i"]
@@ -88,7 +118,7 @@ def tokens(rec: dict) -> int:
 
 
 def _ttype_dollars(rec: dict) -> dict[str, float]:
-    p = PRICES.get(rec.get("model") or "", DEFAULT_PRICE)
+    p = price_for(rec.get("model") or "")
     cc = _cc(rec)
     return dict(
         input=(rec.get("uncached_input_tokens") or 0) * p["i"],
@@ -128,7 +158,16 @@ class AdminClient:
     def _get(self, path: str, params: list[tuple[str, str]]) -> dict:
         r = self._c.get(f"{BASE}/{path}", params=params)
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        # We request one page sized to the window. If the API says there's more,
+        # every bucket past the limit is missing and the total is silently low —
+        # fail loudly instead of publishing an undercount.
+        if data.get("has_more"):
+            raise IncompleteData(
+                f"{path} returned has_more=true: results are truncated and the "
+                f"totals would be understated. Shrink the chunk span or raise limit."
+            )
+        return data
 
     def gather(self) -> dict:
         cfg = self.cfg
@@ -150,6 +189,7 @@ class AdminClient:
         by_key_day: dict[str, dict[str, float]] = {}
         by_key_ttype: dict[str, dict[str, float]] = {}
         days_seen: set[str] = set()
+        unpriced: set[str] = set()
 
         for a, b in _chunks(start, end, 30):
             data = self._get(
@@ -170,7 +210,7 @@ class AdminClient:
                 for rec in bucket["results"]:
                     kid = rec.get("api_key_id") or "(unattributed)"
                     model = rec.get("model") or "(unknown)"
-                    d = dollars(rec)
+                    d = dollars(rec, unpriced)
                     t = tokens(rec)
                     k = by_key.setdefault(kid, dict(usd=0.0, tokens=0, models={}))
                     k["usd"] += d
@@ -211,7 +251,7 @@ class AdminClient:
                 loc = ts.astimezone(tz)
                 busd = 0.0
                 for rec in bucket["results"]:
-                    d = dollars(rec)
+                    d = dollars(rec, unpriced)
                     hod[loc.hour] += d
                     dow[loc.weekday()] += d
                     busd += d
@@ -246,6 +286,7 @@ class AdminClient:
 
         return dict(
             org=cfg.org,
+            unpriced_models=sorted(unpriced),
             window=dict(start=start.date().isoformat(), end=end.date().isoformat(),
                         days=len(days_sorted), tz=cfg.tz),
             generated_at=now.astimezone(tz).strftime("%Y-%m-%d %H:%M %Z"),
@@ -335,7 +376,9 @@ def _cadence(series: dict[str, float], total_days: int) -> tuple[str, str, str, 
 
 def render_html(d: dict, css: str) -> str:
     total = d["total_usd"] or 1
-    haiku = next((m for m in d["by_model"] if "haiku" in m["model"]), {"pct": 0})
+    # Dominant model is whatever actually leads by spend — by_model is sorted desc.
+    top = d["by_model"][0] if d["by_model"] else {"model": "-", "pct": 0}
+    top_name = _sm(top["model"])
     peak = d["peak_day"]
     days = d["window"]["days"]
 
@@ -343,7 +386,7 @@ def render_html(d: dict, css: str) -> str:
         (f"Real spend · {days}d", _usd(d["total_usd"]), "token meter × list price"),
         ("Average / day", _usd(d["avg_daily_usd"]), "≈ " + _usd(d["avg_daily_usd"] * 30, 0) + " / month"),
         ("Peak day", _usd(peak[1]), _esc(peak[0])),
-        ("Dominant model", "<small>Haiku 4.5</small>", f"{haiku['pct']}% of all spend"),
+        ("Dominant model", f"<small>{_esc(top_name)}</small>", f"{top['pct']}% of all spend"),
         ("Active keys", str(len([k for k in d["keys"] if k["usd"] >= 0.05])), "attributed"),
     ]
     kpis = "".join(
@@ -473,6 +516,21 @@ def render_html(d: dict, css: str) -> str:
     title_org = f" — {org}" if org else ""
     subtitle_org = f"{org} · " if org else ""
 
+    # A model with no list price falls back to the top tier — say so on the page,
+    # because every number below it is an estimate until the price table is updated.
+    unpriced = d.get("unpriced_models") or []
+    unpriced_note = (
+        '<div class="card panel-pad" style="border-color:var(--crit);margin-bottom:18px">'
+        '<div class="eyebrow" style="color:var(--crit)">Unpriced models — totals are estimates</div>'
+        f'<p style="margin:6px 0 0">No list price for '
+        f'{", ".join(f"<span class=num>{_esc(m)}</span>" for m in unpriced)}. '
+        'Their spend is charged at the highest tier as a placeholder, so the '
+        'total is an over-estimate rather than an under-estimate. '
+        'Add them to <span class="num">PRICES</span> in <span class="num">render.py</span> '
+        'to make these numbers exact.</p></div>'
+        if unpriced else ""
+    )
+
     return f'''<title>Claude API — Cost &amp; Usage{title_org}</title>
 <style>
 {css}
@@ -484,9 +542,10 @@ def render_html(d: dict, css: str) -> str:
         <div class="sub num">{subtitle_org}{_esc(d["window"]["start"])} → {_esc(d["window"]["end"])} · updated {_esc(d["generated_at"])}</div></div></div>
   </header>
 
+  {unpriced_note}
   <div class="verdict">
     <div class="eyebrow">Summary</div>
-    <h2>Real burn is <span class="hit">{_usd(d["avg_daily_usd"])}/day</span> ({_usd(d["total_usd"])} over {days} days), dominated by <span class="hit">Haiku&nbsp;4.5&nbsp;({haiku["pct"]}%)</span>.</h2>
+    <h2>Real burn is <span class="hit">{_usd(d["avg_daily_usd"])}/day</span> ({_usd(d["total_usd"])} over {days} days), dominated by <span class="hit">{_esc(top_name)}&nbsp;({top["pct"]}%)</span>.</h2>
     <p>Dollars are computed from the Admin token meter × published list price. Prepaid-credit exhaustion (the “API access turned off” emails) is driven by total fleet burn, not any single key — keep a credit buffer above ~{_usd(d["avg_daily_usd"]*30,0)}/month.</p>
     <div class="tags">
       <span class="chip warn"><span class="dot"></span>{len(churn_keys)} keys show prompt-cache churn</span>
@@ -508,7 +567,7 @@ def render_html(d: dict, css: str) -> str:
       <tbody>{keyrows}</tbody></table></div>
   </section>
 
-  <section><div class="sec-head"><h3>Spend by model</h3><div class="note">Haiku volume is the cost center</div></div>
+  <section><div class="sec-head"><h3>Spend by model</h3><div class="note">{_esc(top_name)} is the cost center</div></div>
     <div class="card msplit">{models}</div>
   </section>
 
