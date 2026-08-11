@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from . import cost
+
 BASE = "https://api.anthropic.com/v1/organizations"
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -169,6 +171,30 @@ class AdminClient:
             )
         return data
 
+    def _billed(self, start: dt.datetime, end: dt.datetime) -> dict:
+        """Anthropic's invoice for the window, from cost_report.
+
+        Chunked at 30 days because the endpoint caps `limit` at 31 buckets.
+        Fetched twice — once grouped by description (model / token type /
+        context tier), once by workspace — because it accepts only one
+        grouping dimension per call.
+        """
+        names = {
+            w["id"]: w.get("name") or w["id"]
+            for w in self._get("workspaces", [("limit", "100")]).get("data", [])
+        }
+        by_desc, by_ws = [], []
+        for a, b in _chunks(start, end, 30):
+            base = [("starting_at", _iso(a)), ("ending_at", _iso(b)), ("limit", "31")]
+            by_desc += self._get("cost_report", base + [("group_by[]", "description")]).get("data", [])
+            by_ws += self._get("cost_report", base + [("group_by[]", "workspace_id")]).get("data", [])
+
+        billed = cost.aggregate(by_desc, names)
+        # The description grouping carries no workspace_id, so take that cut
+        # from the second pass and graft it on.
+        billed["by_workspace"] = cost.aggregate(by_ws, names)["by_workspace"]
+        return billed
+
     def gather(self) -> dict:
         cfg = self.cfg
         tz = ZoneInfo(cfg.tz)
@@ -260,6 +286,12 @@ class AdminClient:
 
         total = sum(v["usd"] for v in by_key.values())
 
+        # What Anthropic actually charged, and how far the token-meter estimate
+        # sits from it. If cost_report fails we raise and keep serving the last
+        # good page — a stale complete page beats a live half-page.
+        billed = self._billed(start, end)
+        recon = cost.reconcile(billed, by_model)
+
         # ---- key rows ----
         key_rows = []
         for kid, v in by_key.items():
@@ -286,6 +318,8 @@ class AdminClient:
 
         return dict(
             org=cfg.org,
+            billed=billed,
+            reconciliation=recon,
             unpriced_models=sorted(unpriced),
             window=dict(start=start.date().isoformat(), end=end.date().isoformat(),
                         days=len(days_sorted), tz=cfg.tz),
@@ -376,17 +410,32 @@ def _cadence(series: dict[str, float], total_days: int) -> tuple[str, str, str, 
 
 def render_html(d: dict, css: str) -> str:
     total = d["total_usd"] or 1
-    # Dominant model is whatever actually leads by spend — by_model is sorted desc.
-    top = d["by_model"][0] if d["by_model"] else {"model": "-", "pct": 0}
-    top_name = _sm(top["model"])
-    peak = d["peak_day"]
     days = d["window"]["days"]
 
+    # Money comes from the invoice (cost_report) when we have it; the token
+    # meter is only ever an estimate and is kept for per-key attribution.
+    b = d.get("billed")
+    recon = d.get("reconciliation")
+    money = b["total_usd"] if b else d["total_usd"]
+    money_src = "Anthropic invoice · cost_report" if b else "token meter × list price"
+    dd = (b["by_day"] if b else d["by_day"]) or [dict(day="-", usd=0)]
+    pk = max(dd, key=lambda x: x["usd"])
+    peak = [pk["day"], pk["usd"]]
+    avg = money / max(days, 1)
+
+    # Dominant model follows billed dollars when available, else the estimate.
+    if b and b["by_model"]:
+        top_name = b["by_model"][0]["name"]
+        top_pct = round(100 * b["by_model"][0]["usd"] / money, 1) if money else 0
+    else:
+        t = d["by_model"][0] if d["by_model"] else {"model": "-", "pct": 0}
+        top_name, top_pct = _sm(t["model"]), t["pct"]
+
     kpi = [
-        (f"Real spend · {days}d", _usd(d["total_usd"]), "token meter × list price"),
-        ("Average / day", _usd(d["avg_daily_usd"]), "≈ " + _usd(d["avg_daily_usd"] * 30, 0) + " / month"),
+        (f"Billed · {days}d", _usd(money), money_src),
+        ("Average / day", _usd(avg), "≈ " + _usd(avg * 30, 0) + " / month"),
         ("Peak day", _usd(peak[1]), _esc(peak[0])),
-        ("Dominant model", f"<small>{_esc(top_name)}</small>", f"{top['pct']}% of all spend"),
+        ("Dominant model", f"<small>{_esc(top_name)}</small>", f"{top_pct}% of all spend"),
         ("Active keys", str(len([k for k in d["keys"] if k["usd"] >= 0.05])), "attributed"),
     ]
     kpis = "".join(
@@ -394,8 +443,7 @@ def render_html(d: dict, css: str) -> str:
         for k, v, c in kpi
     )
 
-    # daily chart
-    dd = d["by_day"] or [dict(day="-", usd=0)]
+    # daily chart — dd was picked above (billed when available, else estimate)
     W, H, pL, pR, pT, pB = 1020, 240, 44, 14, 16, 28
     iw, ih = W - pL - pR, H - pT - pB
     mx = max(x["usd"] for x in dd) or 1
@@ -462,14 +510,21 @@ def render_html(d: dict, css: str) -> str:
             f'<td class="r num muted">{_tok(r["tokens"])}</td><td>{chip}</td></tr>'
         )
 
-    # model split
+    # model split — billed dollars when we have them, so this can't contradict
+    # the reconciliation table above it.
     colors = ["var(--accent)", "#5b8def", "#48b0a0", "#b98cd6", "#d68c5b", "#8a909c"]
-    mmax = max((m["usd"] for m in d["by_model"]), default=1)
+    if b and b["by_model"]:
+        msrc = [dict(label=m["name"], usd=m["usd"],
+                     pct=round(100 * m["usd"] / (b["total_usd"] or 1), 1))
+                for m in b["by_model"]]
+    else:
+        msrc = [dict(label=_sm(m["model"]), usd=m["usd"], pct=m["pct"]) for m in d["by_model"]]
+    mmax = max((m["usd"] for m in msrc), default=1) or 1
     models = "".join(
-        f'<div class="mrow"><div class="mn">{_esc(_sm(m["model"]))}</div>'
+        f'<div class="mrow"><div class="mn">{_esc(m["label"])}</div>'
         f'<div class="mbar"><i style="width:{100*m["usd"]/mmax:.1f}%;background:{colors[i%len(colors)]}"></i></div>'
         f'<div class="mv">{_usd(m["usd"])} <small>{m["pct"]}%</small></div></div>'
-        for i, m in enumerate(d["by_model"])
+        for i, m in enumerate(msrc)
     )
 
     # hour of day
@@ -512,6 +567,63 @@ def render_html(d: dict, css: str) -> str:
     churn_keys = [k["name"] for k in d["keys"] if _cache_health(k.get("ttype", {}))[0] == "crit"]
     churn_txt = ", ".join(f'<span class="num">{_esc(n)}</span>' for n in churn_keys[:5]) or "none"
 
+    # --- billed vs estimated -------------------------------------------------
+    recon_section = ""
+    if recon and recon["rows"]:
+        rr = ""
+        for r in recon["rows"]:
+            cls = "crit" if abs(r["diff"]) >= 5 else ("warn" if abs(r["diff"]) >= 1 else "good")
+            sign = "over" if r["diff"] > 0 else ("under" if r["diff"] < 0 else "match")
+            rr += (
+                f'<tr><td><span class="model-pill">{_esc(r["name"])}</span></td>'
+                f'<td class="r money">{_usd(r["billed"])}</td>'
+                f'<td class="r num muted">{_usd(r["computed"])}</td>'
+                f'<td class="r num">{_usd(r["diff"])}</td>'
+                f'<td><span class="chip {cls}"><span class="dot"></span>{sign}</span></td></tr>'
+            )
+        pct = recon["pct"]
+        direction = "above" if recon["diff"] > 0 else "below"
+        recon_section = f'''
+  <section><div class="sec-head"><h3>Billed vs. estimated</h3>
+      <div class="note">invoice is the money · token meter is the attribution</div></div>
+    <div class="card panel-pad" style="margin-bottom:14px">
+      <p style="margin:0">You were billed <span class="hit">{_usd(recon["total_billed"])}</span>.
+      Tokens × list price estimates <span class="num">{_usd(recon["total_computed"])}</span> —
+      <span class="num">{_usd(abs(recon["diff"]))}</span> ({abs(pct)}%) {direction}.
+      A model that reconciles to the cent is priced correctly here. A model that does not
+      is being billed at something other than list — a promotion, or a price the table has
+      wrong. Per-key figures below are estimates; the invoice cannot attribute per key.</p>
+    </div>
+    <div class="card tbl-wrap"><table>
+      <thead><tr><th>Model</th><th class="r">Billed</th><th class="r">Estimated</th>
+        <th class="r">Difference</th><th>&nbsp;</th></tr></thead>
+      <tbody>{rr}</tbody></table></div>
+  </section>'''
+
+    # --- where the money went, by workspace ---------------------------------
+    ws_section = ""
+    if b and b.get("by_workspace"):
+        wmax = max((w["usd"] for w in b["by_workspace"]), default=1) or 1
+        rows_ws = "".join(
+            f'<div class="mrow"><div class="mn">{_esc(w["name"])}</div>'
+            f'<div class="mbar"><i style="width:{100*w["usd"]/wmax:.1f}%"></i></div>'
+            f'<div class="mv">{_usd(w["usd"])} <small>{100*w["usd"]/(b["total_usd"] or 1):.1f}%</small></div></div>'
+            for w in b["by_workspace"]
+        )
+        extras = []
+        if b.get("long_context_usd"):
+            extras.append(f'{_usd(b["long_context_usd"])} of this ran on 1M context, billed '
+                          f'as its own line items but at the same rate as standard context')
+        for nt in b.get("non_token", []):
+            extras.append(f'{_usd(nt["usd"])} is <span class="num">{_esc(nt["desc"])}</span>, '
+                          f'a charge with no tokens behind it')
+        note = ("<p style='margin:14px 0 0'>" + " · ".join(extras) + ".</p>") if extras else ""
+        ws_section = f'''
+  <section><div class="sec-head"><h3>Billed by workspace</h3>
+      <div class="note">real dollars, not estimates</div></div>
+    <div class="card msplit">{rows_ws}</div>{note}
+  </section>'''
+
     org = _esc(d["org"]) if d.get("org") else ""
     title_org = f" — {org}" if org else ""
     subtitle_org = f"{org} · " if org else ""
@@ -545,8 +657,8 @@ def render_html(d: dict, css: str) -> str:
   {unpriced_note}
   <div class="verdict">
     <div class="eyebrow">Summary</div>
-    <h2>Real burn is <span class="hit">{_usd(d["avg_daily_usd"])}/day</span> ({_usd(d["total_usd"])} over {days} days), dominated by <span class="hit">{_esc(top_name)}&nbsp;({top["pct"]}%)</span>.</h2>
-    <p>Dollars are computed from the Admin token meter × published list price. Prepaid-credit exhaustion (the “API access turned off” emails) is driven by total fleet burn, not any single key — keep a credit buffer above ~{_usd(d["avg_daily_usd"]*30,0)}/month.</p>
+    <h2>Anthropic billed you <span class="hit">{_usd(money)}</span> over {days} days — <span class="hit">{_usd(avg)}/day</span>, led by <span class="hit">{_esc(top_name)}&nbsp;({top_pct}%)</span>.</h2>
+    <p>{"Dollars come from the Admin cost report — this is the invoice, not an estimate." if b else "Dollars are computed from the Admin token meter × published list price."} Prepaid-credit exhaustion (the “API access turned off” emails) is driven by total fleet burn, not any single key — keep a credit buffer above ~{_usd(avg*30,0)}/month.</p>
     <div class="tags">
       <span class="chip warn"><span class="dot"></span>{len(churn_keys)} keys show prompt-cache churn</span>
       <span class="chip good"><span class="dot"></span>{len([k for k in d["keys"] if k["usd"]>=0.05])} active keys · no single key dominates</span>
@@ -557,11 +669,14 @@ def render_html(d: dict, css: str) -> str:
 
   <section><div class="sec-head"><h3>Daily spend</h3><div class="note">peak {_usd(peak[1])} on {_esc(peak[0])}</div></div>
     <div class="card chart-card"><div class="chart-wrap">{chart}</div>
-      <div class="legend"><span><span class="swatch" style="background:var(--accent)"></span>Real daily USD</span>
+      <div class="legend"><span><span class="swatch" style="background:var(--accent)"></span>{"Billed daily USD" if b else "Estimated daily USD"}</span>
         <span><span class="swatch" style="background:var(--crit)"></span>Spike → likely credit exhaustion</span></div></div>
   </section>
 
-  <section><div class="sec-head"><h3>Spend by API key</h3><div class="note">sorted by real USD</div></div>
+{recon_section}
+{ws_section}
+
+  <section><div class="sec-head"><h3>Spend by API key</h3><div class="note">estimated — cost_report cannot attribute per key</div></div>
     <div class="card tbl-wrap"><table>
       <thead><tr><th>Key</th><th>Primary model</th><th class="r">Real USD</th><th>Share</th><th class="r">Tokens</th><th>Cache health</th></tr></thead>
       <tbody>{keyrows}</tbody></table></div>
@@ -582,7 +697,7 @@ def render_html(d: dict, css: str) -> str:
   </section>
 
   <footer>
-    <span>Source: Anthropic Admin API · usage_report/messages token meter · dollars = tokens × list price</span>
-    <span>{_usd(d["total_usd"])} · {days} days · updated {_esc(d["generated_at"])}</span>
+    <span>Source: Anthropic Admin API · {"cost_report for dollars, usage_report/messages for per-key attribution" if b else "usage_report/messages token meter · dollars = tokens × list price"}</span>
+    <span>{_usd(money)} · {days} days · updated {_esc(d["generated_at"])}</span>
   </footer>
 </div>'''
