@@ -25,6 +25,10 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
 
 REFRESH_SECONDS = int(os.environ.get("REFRESH_SECONDS", str(6 * 3600)))
 RETRY_SECONDS = int(os.environ.get("RETRY_SECONDS", "300"))
+# How long a stale last-good page is tolerated before /readyz fails and lets
+# Kubernetes restart a wedged pod. Independent of /healthz, which stays a pure
+# liveness check — we don't want an Anthropic outage to restart-loop the pod.
+STALE_AFTER_SECONDS = int(os.environ.get("STALE_AFTER_SECONDS", str(3 * REFRESH_SECONDS)))
 
 CSS = resources.files("dashboard").joinpath("style.css").read_text(encoding="utf-8")
 
@@ -86,12 +90,24 @@ async def healthz() -> str:
     return "ok"
 
 
+def _staleness_seconds() -> float | None:
+    """Age of the last successful refresh, or None before the first one."""
+    if state.generated_at is None:
+        return None
+    return (dt.datetime.now(dt.timezone.utc) - state.generated_at).total_seconds()
+
+
 @app.get("/readyz")
 async def readyz() -> Response:
-    if state.html is not None:
-        return PlainTextResponse("ready")
-    body = state.last_error or "warming up"
-    return PlainTextResponse(body, status_code=503)
+    age = _staleness_seconds()
+    if age is None:
+        body = state.last_error or "warming up"
+        return PlainTextResponse(body, status_code=503)
+    if age > STALE_AFTER_SECONDS:
+        body = (f"stale: last successful refresh was {age:.0f}s ago "
+                 f"(limit {STALE_AFTER_SECONDS}s); last error: {state.last_error or 'none'}")
+        return PlainTextResponse(body, status_code=503)
+    return PlainTextResponse("ready")
 
 
 @app.get("/api/data")
@@ -112,9 +128,22 @@ _WARMING = (
 )
 
 
+_STALE_BANNER = (
+    "<div style='background:#d23f3f;color:#fff;padding:10px 16px;text-align:center;"
+    "font:14px ui-sans-serif,system-ui'>Data is stale — last successful refresh was "
+    "{age:.0f}s ago (limit {limit}s). Showing the last-good page.</div>"
+)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index() -> HTMLResponse:
     if state.html is not None:
-        return HTMLResponse(state.html)
+        age = _staleness_seconds()
+        banner = (
+            _STALE_BANNER.format(age=age, limit=STALE_AFTER_SECONDS)
+            if age is not None and age > STALE_AFTER_SECONDS
+            else ""
+        )
+        return HTMLResponse(banner + state.html)
     err = f"<p style='color:#d23f3f'>{state.last_error}</p>" if state.last_error else ""
     return HTMLResponse(_WARMING.format(err=err), status_code=503)

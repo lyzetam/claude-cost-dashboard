@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import logging
 import math
 import os
+import random
+import time
 from dataclasses import dataclass, field
 from zoneinfo import ZoneInfo
 
@@ -17,8 +20,18 @@ import httpx
 
 from . import cost
 
+log = logging.getLogger("dashboard")
+
 BASE = "https://api.anthropic.com/v1/organizations"
 ANTHROPIC_VERSION = "2023-06-01"
+
+# _get retry policy: a refresh makes ~9 sequential calls, so one transient
+# blip shouldn't abort the whole cycle. 429/5xx/transport errors retry;
+# other 4xx (401/403/404) are permanent and fail fast.
+RETRY_ATTEMPTS = 4
+RETRY_BASE_SECONDS = 1.0
+RETRY_MAX_SECONDS = 30.0
+RETRY_AFTER_CAP_SECONDS = 60.0  # don't let a hostile Retry-After wedge the refresh
 
 # List prices, USD per token. cache-write 5m = 1.25x input, 1h = 2x input;
 # cache-read = 0.1x input. One line per model — add new ones here.
@@ -143,6 +156,17 @@ def _chunks(start: dt.datetime, end: dt.datetime, span_days: int):
         cur = nxt
 
 
+def _retry_delay(attempt: int, retry_after: str | None) -> float:
+    """Seconds to wait before the next attempt (1-indexed attempt just made)."""
+    if retry_after:
+        try:
+            return min(max(float(retry_after), 0.0), RETRY_AFTER_CAP_SECONDS)
+        except ValueError:
+            pass  # non-numeric Retry-After (e.g. HTTP-date) — fall back to backoff
+    delay = min(RETRY_BASE_SECONDS * (2 ** (attempt - 1)), RETRY_MAX_SECONDS)
+    return min(delay * (0.5 + random.random()), RETRY_MAX_SECONDS)
+
+
 # ---------------------------------------------------------------------------
 # fetch + aggregate
 # ---------------------------------------------------------------------------
@@ -158,18 +182,41 @@ class AdminClient:
         self._c.close()
 
     def _get(self, path: str, params: list[tuple[str, str]]) -> dict:
-        r = self._c.get(f"{BASE}/{path}", params=params)
-        r.raise_for_status()
-        data = r.json()
-        # We request one page sized to the window. If the API says there's more,
-        # every bucket past the limit is missing and the total is silently low —
-        # fail loudly instead of publishing an undercount.
-        if data.get("has_more"):
-            raise IncompleteData(
-                f"{path} returned has_more=true: results are truncated and the "
-                f"totals would be understated. Shrink the chunk span or raise limit."
-            )
-        return data
+        for attempt in range(1, RETRY_ATTEMPTS + 1):
+            last = attempt == RETRY_ATTEMPTS
+            try:
+                r = self._c.get(f"{BASE}/{path}", params=params)
+            except httpx.TransportError as e:
+                if last:
+                    raise
+                delay = _retry_delay(attempt, None)
+                log.warning("transport error on %s (attempt %d/%d): %s — retrying in %.1fs",
+                            path, attempt, RETRY_ATTEMPTS, e, delay)
+                time.sleep(delay)
+                continue
+
+            # 429 and 5xx are transient; other 4xx (401/403/404) are permanent.
+            if r.status_code == 429 or r.status_code >= 500:
+                if last:
+                    r.raise_for_status()
+                delay = _retry_delay(attempt, r.headers.get("retry-after"))
+                log.warning("status %d on %s (attempt %d/%d) — retrying in %.1fs",
+                            r.status_code, path, attempt, RETRY_ATTEMPTS, delay)
+                time.sleep(delay)
+                continue
+
+            r.raise_for_status()
+            data = r.json()
+            # We request one page sized to the window. If the API says there's more,
+            # every bucket past the limit is missing and the total is silently low —
+            # fail loudly instead of publishing an undercount. This is a correctness
+            # error, not a transient one, so it is not retried.
+            if data.get("has_more"):
+                raise IncompleteData(
+                    f"{path} returned has_more=true: results are truncated and the "
+                    f"totals would be understated. Shrink the chunk span or raise limit."
+                )
+            return data
 
     def _billed(self, start: dt.datetime, end: dt.datetime) -> dict:
         """Anthropic's invoice for the window, from cost_report.
